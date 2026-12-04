@@ -1,5 +1,6 @@
 import express from "express";
 import { getSubject } from "../subjects.js";
+import { getTopicById } from "../topics.js";
 import {
   listSessions,
   getSession,
@@ -11,7 +12,7 @@ import {
   restoreSession,
   STATUSES,
 } from "../sessions.js";
-import { buildSessionTopicIds, explainNothingDue, MAX_SESSION_TOPICS, MAX_REQUESTED_SESSION_TOPICS } from "../sessionBuilder.js";
+import { buildSessionTopicIds, repeatTopicsToSize, shuffleWithinGroups, explainNothingDue, MAX_SESSION_TOPICS, MAX_REQUESTED_SESSION_TOPICS } from "../sessionBuilder.js";
 import { generateNextLiveQuestion, submitLiveAnswer } from "../liveSession.js";
 import { generateNextReadyQuestion, submitReadyAnswer, submitReadySelfGrade, publicQuestionView, BANK_MODES } from "../readySession.js";
 import { submitSessionReflection, skipSessionReflection } from "../reflection.js";
@@ -54,10 +55,11 @@ async function duringTurn(sessionId, fn) {
 
 // Mounted at /api/sessions — top-level, not nested under a subject, since
 // one session can cover multiple subjects (SPEC.md section 4).
-/** `onReadySessionDone(session)`: index.js uses it to write the next
- * chunk of practice questions in the background (issue #10). Not awaited,
- * and a no-op by default so tests never start a model turn. */
-export function makeSessionsRouter(appDataDir, { onReadySessionDone = () => {} } = {}) {
+/** `onReadySessionStart(session)` and `onReadySessionDone(session)`:
+ * index.js uses them to write practice questions in the background (issues
+ * #10 and #26). Not awaited, and no-ops by default so tests never start a
+ * model turn. */
+export function makeSessionsRouter(appDataDir, { onReadySessionStart = () => {}, onReadySessionDone = () => {} } = {}) {
   const router = express.Router();
 
   router.get("/", async (req, res) => {
@@ -82,15 +84,16 @@ export function makeSessionsRouter(appDataDir, { onReadySessionDone = () => {} }
       const requestedTopicIds = Array.isArray(req.body?.topicIds) ? req.body.topicIds : [];
       const reviewAhead = req.body?.reviewAhead === true;
       const contentIds = Array.isArray(req.body?.contentIds) ? req.body.contentIds.filter((id) => typeof id === "string") : null;
-      // Issue #24: how many topics (one question each) the user wants.
+      // Issue #24: how many questions the user wants.
       const size = req.body?.size ?? MAX_SESSION_TOPICS;
       if (!Number.isInteger(size) || size < 1 || size > MAX_REQUESTED_SESSION_TOPICS) {
         res.status(400).json({ error: `A session can have 1 to ${MAX_REQUESTED_SESSION_TOPICS} questions.` });
         return;
       }
-      const topicIds = requestedTopicIds.length
+      const usesBank = BANK_MODES.includes(req.body?.mode);
+      let topicIds = requestedTopicIds.length
         ? requestedTopicIds
-        : await buildSessionTopicIds(appDataDir, subjectIds, { reviewAhead, contentIds, limit: size, preferBanked: BANK_MODES.includes(req.body?.mode) });
+        : await buildSessionTopicIds(appDataDir, subjectIds, { reviewAhead, contentIds, limit: size, preferBanked: usesBank });
       // An empty session can't ask anything; refuse with a reason instead
       // of creating one that dead-ends on its first question. `nothingDue`
       // lets the UI offer "Review ahead anyway" when there ARE topics.
@@ -99,6 +102,14 @@ export function makeSessionsRouter(appDataDir, { onReadySessionDone = () => {} }
         res.status(400).json({ error: await explainNothingDue(appDataDir, subjectIds, { contentIds }), nothingDue: hasTopics });
         return;
       }
+      if (!requestedTopicIds.length && topicIds.length) {
+        const topics = new Map(await Promise.all(topicIds.map(async (id) => [id, await getTopicById(appDataDir, id)])));
+        // Topics still waiting for questions stay last, as built.
+        topicIds = shuffleWithinGroups(topicIds, (id) => `${topics.get(id).subjectId} ${usesBank && !topics.get(id).bankGeneratedAt}`);
+        // A length the user picked is filled even when fewer topics are due
+        // (issue #26). Live isn't: every question there is a model turn.
+        if (usesBank && req.body?.size !== undefined) topicIds = repeatTopicsToSize(topicIds, size);
+      }
       const session = await createSession(appDataDir, {
         subjectIds,
         mode: req.body?.mode,
@@ -106,6 +117,7 @@ export function makeSessionsRouter(appDataDir, { onReadySessionDone = () => {} }
         topicIds,
         contentIds: contentIds ?? [],
       });
+      if (usesBank) onReadySessionStart(session);
       res.status(201).json(publicSessionView(session));
     } catch (err) {
       res.status(400).json({ error: err.message });

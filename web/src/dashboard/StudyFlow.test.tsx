@@ -381,6 +381,17 @@ test("the no-bank screen's Generate now button writes questions for the session'
   expect(await screen.findByText("Which organelle produces ATP?")).toBeInTheDocument();
 });
 
+test("the no-bank screen says why when writing questions failed (issue #26)", async () => {
+  const user = userEvent.setup();
+  vi.mocked(api.createSession).mockResolvedValue(baseSession({ topicIds: ["t1"] }));
+  vi.mocked(api.generateNextReadyQuestion).mockResolvedValue({ ok: false, noBank: true, topicId: "t1", reason: "No bank questions available yet" });
+  vi.mocked(api.scanBank).mockResolvedValue({ ok: false, skipped: false, topicsProcessed: 0, questionsAdded: 0, errors: ["Not logged in"] });
+  render(<StudyFlow subjects={SUBJECTS} initialSubjectId="s1" onExit={() => {}} />);
+  await user.click(screen.getByRole("button", { name: "Start session" }));
+  await user.click(await screen.findByRole("button", { name: "Generate question bank now" }));
+  expect(await screen.findByText("Not logged in")).toBeInTheDocument();
+});
+
 test("the no-bank screen's Switch to Live instead button starts a live session for the same subjects", async () => {
   const user = userEvent.setup();
   vi.mocked(api.createSession)
@@ -417,7 +428,6 @@ test("shows the reflection prompt once every due topic has been asked", async ()
     done: true,
     awaitingReflection: true,
     session: baseSession({ status: "waiting" }),
-    bankTopUps: [],
   });
   render(<StudyFlow subjects={SUBJECTS} initialSubjectId="s1" onExit={() => {}} />);
   await user.click(screen.getByRole("button", { name: "Start session" }));
@@ -436,7 +446,6 @@ test("Submit reflection stays disabled until at least one field has content, the
     done: true,
     awaitingReflection: true,
     session: baseSession({ status: "waiting" }),
-    bankTopUps: [],
   });
   vi.mocked(api.submitSessionReflection).mockResolvedValue({
     reflection: {
@@ -472,7 +481,6 @@ test("Skip finalizes the session without requiring any reflection field", async 
     done: true,
     awaitingReflection: true,
     session: baseSession({ status: "waiting" }),
-    bankTopUps: [],
   });
   vi.mocked(api.skipSessionReflection).mockResolvedValue(baseSession({ status: "completed" }));
   const onExit = vi.fn();
@@ -495,7 +503,6 @@ test("with the big-ideas setting on, the reflection is followed by a one-click-s
     done: true,
     awaitingReflection: true,
     session: baseSession({ status: "waiting" }),
-    bankTopUps: [],
   });
   vi.mocked(api.skipSessionReflection).mockResolvedValue(baseSession({ status: "completed" }));
   const onExit = vi.fn();
@@ -524,7 +531,6 @@ test("Revise opens the big-ideas editor; saving moves to the next subject and ex
     done: true,
     awaitingReflection: true,
     session: baseSession({ subjectIds: ["s1", "s2"], status: "waiting" }),
-    bankTopUps: [],
   });
   vi.mocked(api.skipSessionReflection).mockResolvedValue(baseSession({ subjectIds: ["s1", "s2"], status: "completed" }));
   vi.mocked(api.getBigIdeas).mockResolvedValue({ subjectId: "s1", text: "", updatedAt: null, history: [] });
@@ -612,7 +618,6 @@ test("resuming a session awaiting reflection shows the same end-of-session messa
     done: true,
     awaitingReflection: true,
     session: baseSession({ status: "waiting", reflectionPending: true }),
-    bankTopUps: [],
   });
   render(
     <StudyFlow

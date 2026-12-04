@@ -129,8 +129,9 @@ test("isBankDrained is false for an empty bank (not-yet-generated, not drained)"
   assert.equal(isBankDrained([]), false);
 });
 
-test("isBankDrained is false when at least one question has never been shown", () => {
-  assert.equal(isBankDrained([{ seenCount: 3 }, { seenCount: 0 }]), false);
+test("isBankDrained is false while two questions have never been shown, true at one (issue #29)", () => {
+  assert.equal(isBankDrained([{ seenCount: 3 }, { seenCount: 0 }, { seenCount: 0 }]), false);
+  assert.equal(isBankDrained([{ seenCount: 3 }, { seenCount: 0 }]), true);
 });
 
 test("isBankDrained is true once every question has seenCount >= 1", () => {

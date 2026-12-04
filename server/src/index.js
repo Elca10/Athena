@@ -34,6 +34,7 @@ import { getAppVersion } from "./bugReport.js";
 import { reconcileInterruptedSessions } from "./sessions.js";
 import { getSubject } from "./subjects.js";
 import { keepBankAhead } from "./questionBankGeneration.js";
+import { prepareSessionBanks, topUpDrainedTopics } from "./readySession.js";
 import { ensureKnownCliDirsOnPath } from "./processUtil.js";
 import { localOnly } from "./localOnly.js";
 
@@ -94,9 +95,19 @@ export async function createApp() {
   app.use(
     "/api/sessions",
     makeSessionsRouter(appDataDir, {
-      // After a Ready session, write the next chunk of practice questions
-      // in the background (issue #10). Never blocks the response.
+      onReadySessionStart: (session) => {
+        prepareSessionBanks(appDataDir, session)
+          .then((errors) => errors.length && recordError(`prepareSessionBanks: ${errors.join("; ").slice(0, 300)}`))
+          .catch((err) => recordError(`prepareSessionBanks: ${err.message ?? err}`));
+      },
+      // After a Ready session, top up the topics it used up and write the
+      // next chunk of practice questions in the background (issue #10).
+      // Never blocks the response.
       onReadySessionDone: (session) => {
+        topUpDrainedTopics(appDataDir, session.topicIds)
+          .then((results) => results.flatMap((r) => r.errors ?? []))
+          .then((errors) => errors.length && recordError(`topUpDrainedTopics: ${errors.join("; ").slice(0, 300)}`))
+          .catch((err) => recordError(`topUpDrainedTopics: ${err.message ?? err}`));
         for (const subjectId of session.subjectIds) {
           getSubject(appDataDir, subjectId)
             .then((subject) => subject && keepBankAhead(appDataDir, subjectId, { subjectName: subject.name }))

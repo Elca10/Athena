@@ -88,6 +88,41 @@ export async function buildSessionTopicIds(
   return topicIds;
 }
 
+/** Most questions one session asks about the same topic. */
+export const MAX_QUESTIONS_PER_TOPIC = 4;
+
+/**
+ * Fills a session up to the length the user chose when fewer topics than
+ * that are available (issue #26): goes round the topics again, so repeats
+ * of one topic stay as far apart as possible. Pure.
+ */
+export function repeatTopicsToSize(topicIds, size) {
+  const length = Math.min(size, topicIds.length * MAX_QUESTIONS_PER_TOPIC);
+  return Array.from({ length: Math.max(length, topicIds.length) }, (_, i) => topicIds[i % topicIds.length]);
+}
+
+/**
+ * Shuffles which topic comes when (issue #29), without changing which
+ * topics were picked or how subjects alternate: topics only swap places
+ * within their own group. `groupOf(id)` names a topic's group. Pure but for
+ * `random`.
+ */
+export function shuffleWithinGroups(topicIds, groupOf, random = Math.random) {
+  const groups = new Map();
+  for (const id of topicIds) {
+    const key = groupOf(id);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(id);
+  }
+  for (const ids of groups.values()) {
+    for (let i = ids.length - 1; i > 0; i--) {
+      const j = Math.floor(random() * (i + 1));
+      [ids[i], ids[j]] = [ids[j], ids[i]];
+    }
+  }
+  return topicIds.map((id) => groups.get(groupOf(id)).pop());
+}
+
 function formatIn(ms) {
   const minutes = Math.max(1, Math.round(ms / 60_000));
   if (minutes < 60) return `in ${minutes} minute${minutes === 1 ? "" : "s"}`;

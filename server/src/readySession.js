@@ -56,7 +56,7 @@ import { getSession, setCurrentQuestion, recordPendingAnswer, recordAnswer, prom
 import { getTopicById, recordTopicReview } from "./topics.js";
 import { listBankQuestions, markQuestionShown, isBankDrained } from "./questionBank.js";
 import { getSubject } from "./subjects.js";
-import { topUpTopicBanks } from "./questionBankGeneration.js";
+import { scanSubjectForBankGeneration, topUpTopicBanks } from "./questionBankGeneration.js";
 import { pickNextTopicId, recentlyAskedTypes, buildGradingPrompt, parseGradingReply, runGradingTurn } from "./liveSession.js";
 import { listPreferences } from "./preferences.js";
 import { targetDifficultyForCard } from "./scheduler.js";
@@ -80,7 +80,9 @@ const MAX_ANSWER_CHARS = 4000;
 /**
  * Picks which of a topic's bank questions to serve next: never-shown
  * questions first, then the one shown longest ago — SPEC.md section 5's
- * "not reused verbatim too soon". Returns `null` for an empty bank (the
+ * "not reused verbatim too soon". That comes before everything below:
+ * narrowing by difficulty first served the same question every session
+ * while unseen ones waited (issue #29). Returns `null` for an empty bank (the
  * "empty or thin bank" case the section also names). Pure, exported for
  * its own test.
  *
@@ -96,7 +98,7 @@ const MAX_ANSWER_CHARS = 4000;
  * topic) falls straight through to the normal order.
  *
  * `targetDifficulty` and `recentTypes` are section 3's Desirable difficulty
- * and Variation rows: narrow the candidate pool to the topic's target
+ * and Variation rows: narrow the unseen questions to the topic's target
  * difficulty (from `scheduler.js`'s `targetDifficultyForCard`), then narrow
  * further to exclude recently-asked types (from `recentlyAskedTypes`,
  * liveSession.js), each applied ONLY when doing so leaves at least one
@@ -113,7 +115,11 @@ export function pickBankQuestion(questions, { preferGeneration = false, targetDi
     const generation = questions.find((q) => q.isGenerationQuestion && q.seenCount === 0);
     if (generation) return generation;
   }
-  let candidates = questions;
+  let candidates = questions.filter((q) => q.seenCount === 0);
+  if (!candidates.length) {
+    const shownAt = (q) => (q.lastShownAt ? Date.parse(q.lastShownAt) : -Infinity);
+    return questions.reduce((oldest, q) => (shownAt(q) < shownAt(oldest) ? q : oldest));
+  }
   if (targetDifficulty) {
     const atDifficulty = candidates.filter((q) => q.difficulty === targetDifficulty);
     if (atDifficulty.length) candidates = atDifficulty;
@@ -122,12 +128,7 @@ export function pickBankQuestion(questions, { preferGeneration = false, targetDi
     const notRecent = candidates.filter((q) => !recentTypes.includes(q.type));
     if (notRecent.length) candidates = notRecent;
   }
-  return candidates.slice().sort((a, b) => {
-    if (a.seenCount !== b.seenCount) return a.seenCount - b.seenCount;
-    const aShown = a.lastShownAt ? Date.parse(a.lastShownAt) : -Infinity;
-    const bShown = b.lastShownAt ? Date.parse(b.lastShownAt) : -Infinity;
-    return aShown - bShown;
-  })[0];
+  return candidates[0];
 }
 
 /**
@@ -147,18 +148,51 @@ export function publicQuestionView(question) {
   return question.pendingAnswer ? { ...rest, modelAnswer, rubric, misconceptions } : rest;
 }
 
+// The ways one fill-in answer can be written without changing what it says
+// (issue #30). Case, spaces, quote marks and a final full stop never count;
+// a hyphen joining two words ("run-time") may be left out, but a minus
+// ("m-n") may not.
+function answerForms(text) {
+  const base = text
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\u2010-\u2015\u2212]/g, "-")
+    .replace(/["'`\u2018\u2019\u201c\u201d]/g, "")
+    .trim()
+    .replace(/[.,;]+$/, "");
+  const squash = (s) => s.replace(/\s+/g, "");
+  const unhyphenated = base.replace(/(?<=\p{L}{2})-(?=\p{L}{2})/gu, "");
+  return new Set([squash(base), squash(unhyphenated)].filter(Boolean));
+}
+
+// "execution (run) time" -> "execution time". Only an aside in words, set
+// off by a space: the brackets in "f(n)" or "2 (a+b)" are part of the answer.
+function withoutAsides(text) {
+  return text.replace(/(^|\s)\([\p{L}\s-]{2,}\)(?=\s|$)/gu, "$1");
+}
+
+/** Whether a fill-in answer says the same thing as the answer key. */
+export function sameClozeAnswer(given, expected) {
+  const [a, b] = [String(given ?? ""), String(expected ?? "")];
+  const overlap = (x, y) => {
+    const forms = answerForms(y);
+    return [...answerForms(x)].some((form) => forms.has(form));
+  };
+  // An aside may be missing from one side; two different asides still differ.
+  return overlap(a, b) || overlap(withoutAsides(a), b) || overlap(a, withoutAsides(b));
+}
+
 /**
  * Compares a user's answer to a bank question's own answer key.
- * `question.type` must be one of `AUTO_GRADED_TYPES`. Cloze comparison is
- * trimmed and case-insensitive. Pure, exported for its own test.
+ * `question.type` must be one of `AUTO_GRADED_TYPES`. Cloze comparison
+ * ignores formatting (`sameClozeAnswer`). Pure, exported for its own test.
  */
 export function gradeAutoGradedAnswer(question, { selectedIndex, answerText } = {}) {
   if (question.type === "multiple_choice") {
     return Number.isInteger(selectedIndex) && selectedIndex === question.correctIndex;
   }
   if (question.type === "cloze") {
-    const normalize = (s) => String(s ?? "").trim().toLowerCase();
-    return normalize(answerText) === normalize(question.clozeAnswer);
+    return sameClozeAnswer(answerText, question.clozeAnswer);
   }
   throw new Error(`gradeAutoGradedAnswer only applies to ${AUTO_GRADED_TYPES.join("/")}: ${question.type}`);
 }
@@ -231,7 +265,7 @@ export async function topUpDrainedTopics(appDataDir, topicIds, { topUp = topUpTo
   // Drained topics grouped by subject: one top-up (as few turns as the
   // batching allows) per subject, not one turn per topic (issue #10).
   const drainedBySubject = new Map();
-  for (const topicId of topicIds) {
+  for (const topicId of new Set(topicIds)) {
     const questions = await listBankQuestions(appDataDir, topicId);
     if (!isBankDrained(questions)) continue;
 
@@ -251,16 +285,51 @@ export async function topUpDrainedTopics(appDataDir, topicIds, { topUp = topUpTo
 }
 
 /**
+ * Writes the questions a session that just started will run out of (issue
+ * #26), so they're there by the time it reaches them: for its topics that
+ * have none yet, and for topics it asks about more often than they have
+ * unseen questions. Does nothing when no topic has questions: the session
+ * can't start then, and the user is offered the choice of writing them or
+ * switching to Live. Returns any errors. `scan`/`topUp` are test seams.
+ */
+export async function prepareSessionBanks(appDataDir, session, { scan = scanSubjectForBankGeneration, topUp = topUpTopicBanks } = {}) {
+  const needed = new Map();
+  for (const id of session.topicIds) needed.set(id, (needed.get(id) ?? 0) + 1);
+
+  const bySubject = new Map();
+  let anyReady = false;
+  for (const [topicId, count] of needed) {
+    const topic = await getTopicById(appDataDir, topicId);
+    if (!topic) continue;
+    const questions = await listBankQuestions(appDataDir, topicId);
+    if (questions.length) anyReady = true;
+    if (!bySubject.has(topic.subjectId)) bySubject.set(topic.subjectId, { missing: [], short: [] });
+    const lists = bySubject.get(topic.subjectId);
+    if (!topic.bankGeneratedAt) lists.missing.push(topicId);
+    else if (questions.filter((q) => q.seenCount === 0).length < count) lists.short.push(topicId);
+  }
+  if (!anyReady) return [];
+
+  const errors = [];
+  for (const [subjectId, { missing, short }] of bySubject) {
+    const subjectName = (await getSubject(appDataDir, subjectId))?.name ?? "";
+    if (missing.length) errors.push(...(await scan(appDataDir, subjectId, { subjectName, topicIds: missing })).errors);
+    if (short.length) errors.push(...(await topUp(appDataDir, short, { subjectName })).errors);
+  }
+  return errors;
+}
+
+/**
  * Serves a Ready session's next question: `pickNextTopicId` decides which
  * due topic (if any) is next, same interleaving-order logic Live mode
  * uses; `pickBankQuestion` picks the least-recently-shown bank question for
  * it. Once every topic's been asked, the session moves to "waiting" for
  * its end-of-session reflection (`sessions.js`'s `promptReflection`, same
- * as Live mode — `reflection.js` is what actually finalizes it) and tops
- * up any topic it drained (`topUpDrainedTopics`), mirroring
+ * as Live mode — `reflection.js` is what actually finalizes it), with
  * `generateNextLiveQuestion`'s `{ok: true, done: true, awaitingReflection:
- * true, session}` shape with an added `bankTopUps` array (empty when
- * nothing needed topping up).
+ * true, session}` shape. Topping up the topics it drained is the caller's
+ * job, in the background: waiting for those model turns here held up the
+ * end of a long session for minutes.
  * An empty/not-yet-generated bank for the next topic (SPEC.md section 5's
  * "empty or thin bank") is a real, recoverable outcome, not a caller
  * mistake — it comes back as `{ok: false, noBank: true, topicId, reason}`
@@ -270,19 +339,20 @@ export async function topUpDrainedTopics(appDataDir, topicIds, { topUp = topUpTo
  * Validation errors (bad session id, wrong mode, a question already
  * served, no topics at all) throw, same as Live.
  */
-export async function generateNextReadyQuestion(appDataDir, sessionId, { topUp = topUpTopicBanks } = {}) {
+export async function generateNextReadyQuestion(appDataDir, sessionId) {
   const session = await getSession(appDataDir, sessionId);
   if (!session) throw new Error(`Session not found: ${sessionId}`);
   if (!BANK_MODES.includes(session.mode)) throw new Error(`generateNextReadyQuestion only applies to ready-mode sessions: ${sessionId}`);
-  if (session.currentQuestion) throw new Error(`Session already has a current question: ${sessionId}`);
+  // Already up (say, the user left while it was loading and came back):
+  // hand it over. An error here left the session with no way on (issue #26).
+  if (session.currentQuestion) return { ok: true, session };
   if (!session.topicIds.length) throw new Error(`Session has no topics to ask about: ${sessionId}`);
-  if (session.reflectionPending) return { ok: true, done: true, awaitingReflection: true, session, bankTopUps: [] };
+  if (session.reflectionPending) return { ok: true, done: true, awaitingReflection: true, session };
 
   const topicId = pickNextTopicId(session.topicIds, session.history);
   if (topicId === null) {
     const waiting = await promptReflection(appDataDir, sessionId);
-    const bankTopUps = await topUpDrainedTopics(appDataDir, session.topicIds, { topUp });
-    return { ok: true, done: true, awaitingReflection: true, session: waiting, bankTopUps };
+    return { ok: true, done: true, awaitingReflection: true, session: waiting };
   }
   const topic = await getTopicById(appDataDir, topicId);
   if (!topic) throw new Error(`Topic not found: ${topicId}`);
@@ -318,6 +388,17 @@ export async function generateNextReadyQuestion(appDataDir, sessionId, { topUp =
   };
   const updated = await setCurrentQuestion(appDataDir, sessionId, question);
   return { ok: true, session: updated };
+}
+
+/**
+ * Applies an answer to its topic's schedule. When a session asks about a
+ * topic again (issue #26), another right answer minutes later says nothing
+ * about remembering it for days, so it doesn't count as a second spaced
+ * review (that marked topics mastered in one sitting). A miss always counts.
+ */
+async function reviewTopicOnce(appDataDir, session, topicId, rating) {
+  const repeat = session.history.some((entry) => entry.topicId === topicId);
+  return repeat && rating !== "again" ? getTopicById(appDataDir, topicId) : recordTopicReview(appDataDir, topicId, rating);
 }
 
 /**
@@ -359,7 +440,7 @@ export async function submitReadyAnswer(appDataDir, sessionId, { answerText, sel
     const isCorrect = gradeAutoGradedAnswer(question, { selectedIndex, answerText: trimmedAnswer });
     const rating = mapAutoGradeToRating(isCorrect);
     const topicBefore = await getTopicById(appDataDir, question.topicId);
-    const topicAfter = await recordTopicReview(appDataDir, question.topicId, rating);
+    const topicAfter = await reviewTopicOnce(appDataDir, session, question.topicId, rating);
     const entry = {
       ...question,
       answerText: question.type === "cloze" ? trimmedAnswer : null,
@@ -440,7 +521,7 @@ async function gradeHybridAnswer(appDataDir, session, answerText, confidence, ru
   const parsed = parseGradingReply(replyText);
   if (!parsed.ok) return parsed;
 
-  const topicAfter = await recordTopicReview(appDataDir, topic.id, parsed.rating);
+  const topicAfter = await reviewTopicOnce(appDataDir, session, topic.id, parsed.rating);
   const entry = {
     ...question,
     answerText,
@@ -492,7 +573,7 @@ export async function submitReadySelfGrade(appDataDir, sessionId, { selfGrades }
 
   const rating = mapSelfGradeToRating(selfGrades);
   const topicBefore = await getTopicById(appDataDir, question.topicId);
-  const topicAfter = await recordTopicReview(appDataDir, question.topicId, rating);
+  const topicAfter = await reviewTopicOnce(appDataDir, session, question.topicId, rating);
 
   const { pendingAnswer, ...questionWithoutPending } = question;
   const entry = {

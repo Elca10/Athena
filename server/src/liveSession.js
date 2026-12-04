@@ -34,7 +34,7 @@
 // `--disallowedTools` deny list rather than a prompt-level request, even
 // though neither turn ever needed file access in the first place.
 
-import { runCommand, backgroundTurnArgs, LIVE_MODEL } from "./processUtil.js";
+import { runCommand, claudeFailure, backgroundTurnArgs, LIVE_MODEL } from "./processUtil.js";
 import { getSession, setCurrentQuestion, recordAnswer, promptReflection, listSessions } from "./sessions.js";
 import { getSubject } from "./subjects.js";
 import { getTopicById, recordTopicReview } from "./topics.js";
@@ -48,7 +48,7 @@ import { justReachedMastered } from "./subjectSummary.js";
 /** This turn needs no tools at all — it answers from the topic name/notes
  * given in the prompt, so every tool is denied rather than just the
  * obviously dangerous ones. */
-const DENIED_TOOLS = ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "WebFetch", "WebSearch", "mcp__*"];
+const DENIED_TOOLS = ["Read", "Write", "Edit", "NotebookEdit", "Bash", "WebFetch", "WebSearch", "mcp__*"];
 
 /** SPEC.md section 5's question-type list, minus the two (multiple choice,
  * cloze) that need auto-gradable structured answer data this module
@@ -77,15 +77,22 @@ const TAGGED_FEEDBACK_FENCE_RE = /```json\s+athena-live-feedback\s*\n([\s\S]*?)`
 const PLAIN_FENCE_RE = /```(?:json)?\s*\n([\s\S]*?)```/g;
 
 /**
- * Picks the next topic a Live session should ask about: the first entry
- * in `topicIds` with no matching `history` entry yet, preserving
- * `sessionBuilder.js`'s interleaving order. Returns `null` once every
- * topic has been asked — the caller's signal to end the session rather
- * than generate another question. Pure, exported for its own test.
+ * Picks the next topic a session should ask about: the first entry in
+ * `topicIds` with no matching `history` entry yet, preserving
+ * `sessionBuilder.js`'s interleaving order. A topic listed twice is asked
+ * about twice (`repeatTopicsToSize`). Returns `null` once every entry has
+ * been asked — the caller's signal to end the session rather than generate
+ * another question. Pure, exported for its own test.
  */
 export function pickNextTopicId(topicIds, history) {
-  const asked = new Set((history ?? []).map((entry) => entry.topicId));
-  return topicIds.find((id) => !asked.has(id)) ?? null;
+  const asked = new Map();
+  for (const { topicId } of history ?? []) asked.set(topicId, (asked.get(topicId) ?? 0) + 1);
+  for (const id of topicIds) {
+    const left = asked.get(id) ?? 0;
+    if (!left) return id;
+    asked.set(id, left - 1);
+  }
+  return null;
 }
 
 /**
@@ -239,7 +246,7 @@ export async function runFirstQuestionTurn(prompt, { env } = {}) {
     input: prompt,
   });
   if (result.code !== 0) {
-    throw new Error(`claude exited with code ${result.code}: ${result.stderr.slice(0, 300)}`);
+    throw claudeFailure(result);
   }
   return result.stdout;
 }
@@ -270,7 +277,9 @@ export async function generateNextLiveQuestion(appDataDir, sessionId, { runTurn 
   const session = await getSession(appDataDir, sessionId);
   if (!session) throw new Error(`Session not found: ${sessionId}`);
   if (session.mode !== "live") throw new Error(`generateNextLiveQuestion only applies to live-mode sessions: ${sessionId}`);
-  if (session.currentQuestion) throw new Error(`Session already has a current question: ${sessionId}`);
+  // Already up (say, the user left while it was loading and came back):
+  // hand it over. An error here left the session with no way on (issue #26).
+  if (session.currentQuestion) return { ok: true, session };
   if (!session.topicIds.length) throw new Error(`Session has no topics to ask about: ${sessionId}`);
   // Ended early (or finished) and waiting on its reflection: never start a
   // new model turn for it.
@@ -427,7 +436,7 @@ export async function runGradingTurn(prompt, { env } = {}) {
     input: prompt,
   });
   if (result.code !== 0) {
-    throw new Error(`claude exited with code ${result.code}: ${result.stderr.slice(0, 300)}`);
+    throw claudeFailure(result);
   }
   return result.stdout;
 }

@@ -16,6 +16,7 @@ import {
   QUESTIONS_PER_TOPIC,
   planBankTurns,
   keepBankAhead,
+  writeMoreQuestions,
   BANK_CHUNK_TOPICS,
 } from "../questionBankGeneration.js";
 import { makeTempDir } from "../testHelpers/tempDir.js";
@@ -657,4 +658,37 @@ test("keepBankAhead tops up to one chunk of never-studied topics with questions,
   assert.equal(asked, 3, "only enough to make a full chunk");
   await keepBankAhead(dir, "s1", { subjectName: "S", runTurn });
   assert.equal(asked, 3, "a full chunk is ready: no model call");
+});
+
+test("a top-up tells the model which questions exist and drops any it repeats (issue #29)", async () => {
+  const dir = await scratchDir();
+  const [topic] = await addPlannedTopics(dir, "subject-1", ["Recursion"]);
+  await addBankQuestions(dir, topic.id, "subject-1", [validQuestion()]);
+  const runTurn = async (prompt) => {
+    assert.match(prompt, /don't repeat or reword these:\n"Recursion":\n- What is a binary search tree\?/);
+    return bankReply([{ topicName: "Recursion", questions: [validQuestion(), validQuestion({ prompt: "Something new" })] }]);
+  };
+  const result = await topUpTopicBank(dir, topic.id, { subjectName: "CS", runTurn });
+  assert.equal(result.questionsAdded, 1);
+  assert.deepEqual((await listBankQuestions(dir, topic.id)).map((q) => q.prompt), ["What is a binary search tree?", "Something new"]);
+});
+
+test("writeMoreQuestions covers topics with no questions, then the ones running low (issue #27)", async () => {
+  const dir = await scratchDir();
+  const [full, low, empty] = await addPlannedTopics(dir, "subject-1", ["Full", "Low", "Empty"]);
+  await addBankQuestions(dir, full.id, "subject-1", [validQuestion(), validQuestion({ prompt: "Second" })]);
+  await addBankQuestions(dir, low.id, "subject-1", [validQuestion()]);
+  await markBankGenerated(dir, [full.id, low.id]);
+  const runTurn = async (prompt) =>
+    bankReply(
+      ["Full", "Low", "Empty"]
+        .filter((name) => prompt.includes(`. "${name}"`))
+        .map((topicName) => ({ topicName, questions: [validQuestion({ prompt: `New for ${topicName}` })] })),
+    );
+  const result = await writeMoreQuestions(dir, "subject-1", { subjectName: "CS", runTurn, limit: 2 });
+  assert.equal(result.questionsAdded, 2);
+  assert.deepEqual(result.errors, []);
+  assert.equal((await listBankQuestions(dir, empty.id)).length, 1);
+  assert.equal((await listBankQuestions(dir, low.id)).length, 2);
+  assert.equal((await listBankQuestions(dir, full.id)).length, 2);
 });

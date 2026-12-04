@@ -58,7 +58,7 @@ import { AppearanceMenu } from "../theme/AppearanceMenu";
 // reflection prompt.
 type StartOptions = { reviewAhead?: boolean; contentIds?: string[]; focus?: SessionFocus; size?: number };
 
-// Issue #24: how many questions a session asks (one per topic). 12 is the
+// Issue #24: how many questions a session asks. 12 is the
 // server's default, so it's never sent; the choice is remembered here.
 const DEFAULT_SESSION_SIZE = 12;
 const SESSION_SIZES = [5, 10, 12, 20, 30, 50];
@@ -375,7 +375,7 @@ function ModePicker({
             ))}
           </select>
         </label>
-        <p className="study-picker-hint">One question per topic. Fewer if fewer topics are due.</p>
+        <p className="study-picker-hint">Ready and Hybrid ask up to 4 questions per topic to reach the length you pick. Live and the standard length ask one per topic, so they can be shorter.</p>
       </fieldset>
       <fieldset className="study-picker-mode">
         <legend>Content</legend>
@@ -665,8 +665,15 @@ function ReadySessionScreen({
         setEnded(true);
         return;
       }
-      setActiveQuestion(result.session.currentQuestion);
+      const next = result.session.currentQuestion;
+      setActiveQuestion(next);
       resetQuestionState();
+      // Already answered and waiting on its self-grade (left half-way).
+      const reveal = revealedFromPendingAnswer(next);
+      if (reveal) {
+        setRevealed(reveal);
+        setSelfGrades(reveal.rubric.map(() => null));
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Couldn't load the next question.");
     } finally {
@@ -755,9 +762,14 @@ function ReadySessionScreen({
     setGenerating(true);
     setGenerateError(null);
     try {
+      const problems: string[] = [];
       for (const subjectId of session.subjectIds) {
-        await scanBank(subjectId, { topicIds: session.topicIds ?? [] });
+        const result = await scanBank(subjectId, { topicIds: session.topicIds ?? [] });
+        if (result.skipped) problems.push("Athena is already writing these questions. Give it a minute or two, then try again.");
+        problems.push(...result.errors);
       }
+      // Only seen if the next topic still has no questions.
+      if (problems.length) setGenerateError([...new Set(problems)].join(" "));
       await fetchNext(session.id);
     } catch (err) {
       setGenerateError(err instanceof Error ? err.message : "Couldn't generate the question bank.");

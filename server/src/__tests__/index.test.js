@@ -299,8 +299,12 @@ test("POST /api/sessions builds a session of the requested size, 12 by default, 
   try {
     assert.equal((await (await post({})).json()).topicIds.length, 12);
     assert.equal((await (await post({ size: 20 })).json()).topicIds.length, 20);
-    // More than the 30 due topics: just all of them.
-    assert.equal((await (await post({ size: 50 })).json()).topicIds.length, 30);
+    // More than the 30 due topics: every topic once, then round again (issue #26).
+    const long = (await (await post({ size: 50 })).json()).topicIds;
+    assert.equal(long.length, 50);
+    assert.equal(new Set(long.slice(0, 30)).size, 30);
+    // Live asks one question per topic: each is a model turn.
+    assert.equal((await (await post({ size: 50, mode: "live" })).json()).topicIds.length, 30);
     for (const size of [0, 51, 2.5, "20"]) {
       const res = await post({ size });
       assert.equal(res.status, 400, `size ${JSON.stringify(size)}`);

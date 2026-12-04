@@ -257,3 +257,15 @@ test("Close and Escape are blocked by an unsaved big ideas edit, same as AddCont
   await user.click(screen.getByRole("button", { name: "Close" }));
   expect(onClose).toHaveBeenCalledTimes(1);
 });
+
+test("writes more practice questions on request and says how many (issue #27)", async () => {
+  mockEmpty();
+  vi.mocked(api.listTopics).mockResolvedValue([baseTopic()]);
+  vi.mocked(api.writeMoreQuestions).mockResolvedValue({ ok: true, skipped: false, questionsAdded: 4, errors: [] });
+  const onContentChanged = vi.fn();
+  render(<SubjectDetailPanel subjectId="s1" subjectName="Biology" onClose={() => {}} onContentChanged={onContentChanged} />);
+  await userEvent.click(await screen.findByRole("button", { name: "Write more practice questions" }));
+  expect(await screen.findByText("Added 4 practice questions.")).toBeInTheDocument();
+  expect(api.writeMoreQuestions).toHaveBeenCalledWith("s1");
+  expect(onContentChanged).toHaveBeenCalled();
+});

@@ -2,7 +2,7 @@ import express from "express";
 import { getSubject } from "../subjects.js";
 import { listTopics, listDueTopics, recordTopicReview } from "../topics.js";
 import { scanSubjectForTopics } from "../topicExtraction.js";
-import { scanSubjectForBankGeneration, BANK_CHUNK_TOPICS } from "../questionBankGeneration.js";
+import { scanSubjectForBankGeneration, writeMoreQuestions, BANK_CHUNK_TOPICS } from "../questionBankGeneration.js";
 import { listBankQuestions } from "../questionBank.js";
 import { RATINGS } from "../scheduler.js";
 
@@ -56,6 +56,13 @@ export function makeTopicsRouter(appDataDir) {
       ...(topicIds ? { topicIds } : { limit: BANK_CHUNK_TOPICS }),
     });
     res.json(result);
+  });
+
+  // The subject page's "Write more practice questions" (issue #27).
+  router.post("/bank/more", async (req, res) => {
+    const subject = await requireSubject(req, res);
+    if (!subject) return;
+    res.json(await writeMoreQuestions(appDataDir, req.params.id, { subjectName: subject.name }));
   });
 
   router.post("/:topicId/review", async (req, res) => {

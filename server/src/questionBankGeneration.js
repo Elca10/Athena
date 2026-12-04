@@ -14,19 +14,19 @@
 // topics instead of every turn re-reading the subject's first batch of
 // files. Only a topic with no known source falls back to that first batch.
 
-import { runCommand, backgroundTurnArgs, QUESTION_MODEL, QUESTION_EFFORT } from "./processUtil.js";
+import { runCommand, claudeFailure, backgroundTurnArgs, QUESTION_MODEL, QUESTION_EFFORT } from "./processUtil.js";
 import { listContent } from "./content.js";
 import { loadMaterial, excerptFor, materialBlock, MATERIAL_IS_DATA } from "./material.js";
 import { batchFiles, MAX_FILES_PER_BATCH, MAX_BATCH_BYTES } from "./topicExtraction.js";
 import { listTopics, listTopicsNeedingBank, markBankGenerated, getTopicById } from "./topics.js";
 import { MAX_SESSION_TOPICS } from "./sessionBuilder.js";
-import { addBankQuestions, QUESTION_TYPES, DIFFICULTIES } from "./questionBank.js";
+import { addBankQuestions, listBankQuestions, QUESTION_TYPES, DIFFICULTIES } from "./questionBank.js";
 import { listPreferences } from "./preferences.js";
 import { formatPreferencesBlock } from "./preferencesPrompt.js";
 import { getPersonaBlock } from "./persona/persona.js";
 import { trimToSentences } from "./textLimits.js";
 
-const DENIED_TOOLS = ["Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "WebFetch", "WebSearch", "mcp__*"];
+const DENIED_TOOLS = ["Write", "Edit", "NotebookEdit", "Bash", "WebFetch", "WebSearch", "mcp__*"];
 
 /** Topics asked about in a single turn. Keeps one turn's reply (several
  * questions per topic, each with a model answer/rubric) from growing
@@ -49,6 +49,11 @@ export const MAX_PARALLEL_TURNS = 3;
  * every possible angle in one pass; `topUpTopicBank` (triggered by a Ready
  * session draining a topic) adds more using this same batch size. */
 export const QUESTIONS_PER_TOPIC = 4;
+
+/** A topic's newest questions shown to the model so it writes different
+ * ones (issue #29), and how much of each. */
+const MAX_EXISTING_SHOWN = 12;
+const MAX_EXISTING_CHARS = 160;
 
 const MAX_PROMPT_CHARS = 1000;
 const MAX_ANSWER_CHARS = 2000;
@@ -100,6 +105,13 @@ export function buildBankPrompt({ subjectName, topics, files, questionsPerTopic 
     .map((t, i) => `${i + 1}. "${t.name}"${t.notes ? ` — ${t.notes}` : ""}${t.isNewTopic ? " (the user has never been reviewed on this topic before)" : ""}`)
     .join("\n");
 
+  const existing = topics.filter((t) => t.existingPrompts?.length);
+  const existingBlock = existing.length
+    ? `\nThe user already has the questions below. Write new ones that test something else or come at it from another angle; don't repeat or reword these:\n${existing
+        .map((t) => `"${t.name}":\n${t.existingPrompts.slice(-MAX_EXISTING_SHOWN).map((p) => `- ${p.slice(0, MAX_EXISTING_CHARS)}`).join("\n")}`)
+        .join("\n")}\n`
+    : "";
+
   const newTopicNames = topics.filter((t) => t.isNewTopic).map((t) => `"${t.name}"`);
   const generationBlock = newTopicNames.length
     ? `\nFor each topic marked "never been reviewed on this topic before" (${newTopicNames.join(", ")}): per this app's "generation" study principle, make exactly ONE of its questions an attempt-first question — do NOT explain the topic first; ask something that invites an attempt or a prediction (e.g. "what do you think X means", "how would you approach Y"), pitched at someone encountering it for the first time. Use one of these types for it: ${SELF_GRADED_TYPES.join(", ")} (not multiple_choice/cloze — those don't fit an open-ended first attempt). Set "isGenerationQuestion": true on that one question only; every other question (including the rest of that same topic's) should have "isGenerationQuestion": false.\n`
@@ -115,7 +127,7 @@ ${filesBlock}
 
 Write a question bank for these topics:
 ${topicsBlock}
-
+${existingBlock}
 For EACH topic above, write exactly ${questionsPerTopic} questions, varied in type and angle (not ${questionsPerTopic} versions of the same question) — pick from: ${QUESTION_TYPES.join(", ")}. For every question, give:
 - "prompt": the question text shown to the user, one or two sentences (for "cloze", include a blank in the text, e.g. "_____"). It must stand on its own: the user never sees the material, so don't refer to "the slide", "the passage", "the reading" or anything else they can't see, and never put answer options in the prompt text.
 - "difficulty": one of intro, medium, hard.
@@ -289,7 +301,7 @@ export async function runBankGenerationTurn(prompt, { env } = {}) {
     input: prompt,
   });
   if (result.code !== 0) {
-    throw new Error(`claude exited with code ${result.code}: ${result.stderr.slice(0, 300)}`);
+    throw claudeFailure(result);
   }
   return result.stdout;
 }
@@ -367,7 +379,13 @@ async function generateAndStoreBank(appDataDir, subjectId, { subjectName, topics
   // topic can arrive here already reviewed via Live before ever getting a
   // Ready-mode bank, so this is independent of whether a bank already
   // exists (buildBankPrompt's header comment has the full reasoning).
-  const annotatedTopics = topics.map((t) => ({ ...t, isNewTopic: (t.fsrs?.reps ?? 0) === 0 }));
+  // Only a first bank needs the attempt-first question, not a top-up.
+  const annotatedTopics = await Promise.all(
+    topics.map(async (t) => {
+      const existingPrompts = (await listBankQuestions(appDataDir, t.id)).map((q) => q.prompt);
+      return { ...t, existingPrompts, isNewTopic: (t.fsrs?.reps ?? 0) === 0 && !existingPrompts.length };
+    }),
+  );
   const turns = planBankTurns(annotatedTopics, filesById, fallbackFiles);
 
   const errors = [];
@@ -400,11 +418,13 @@ async function generateAndStoreBank(appDataDir, subjectId, { subjectName, topics
     const byName = new Map(parsed.topics.map((t) => [t.topicName.trim().toLowerCase(), t]));
     for (const topic of batch) {
       const match = byName.get(topic.name.trim().toLowerCase());
-      if (!match || !match.questions.length) {
+      const had = new Set(topic.existingPrompts.map((p) => p.toLowerCase()));
+      const fresh = (match?.questions ?? []).filter((q) => !had.has(q.prompt.toLowerCase()));
+      if (!fresh.length) {
         errors.push(`Topic "${topic.name}" not processed: the reply had no usable questions for it`);
         continue;
       }
-      const added = await addBankQuestions(appDataDir, topic.id, topic.subjectId, match.questions);
+      const added = await addBankQuestions(appDataDir, topic.id, topic.subjectId, fresh);
       questionsAdded += added.length;
       generatedTopicIds.push(topic.id);
     }
@@ -513,6 +533,25 @@ export async function topUpTopicBanks(appDataDir, topicIds, { subjectName, runTu
   } finally {
     for (const id of ids) inFlightTopUpTopics.delete(id);
   }
+}
+
+/**
+ * "Write more practice questions" (issue #27): one chunk of topics per
+ * click. Topics with no questions come first, then the ones with the
+ * fewest unseen questions left.
+ */
+export async function writeMoreQuestions(appDataDir, subjectId, { subjectName, runTurn = runBankGenerationTurn, limit = BANK_CHUNK_TOPICS } = {}) {
+  const hadBank = (await listTopics(appDataDir, subjectId)).filter((t) => t.bankGeneratedAt);
+  const first = await scanSubjectForBankGeneration(appDataDir, subjectId, { subjectName, runTurn, limit });
+  const room = limit - first.topicsProcessed;
+  if (first.skipped || first.errors.length || room <= 0 || !hadBank.length) return first;
+
+  const ranked = await Promise.all(
+    hadBank.map(async (t) => ({ id: t.id, unseen: (await listBankQuestions(appDataDir, t.id)).filter((q) => q.seenCount === 0).length })),
+  );
+  ranked.sort((a, b) => a.unseen - b.unseen);
+  const more = await topUpTopicBanks(appDataDir, ranked.slice(0, room).map((t) => t.id), { subjectName, runTurn });
+  return { ...more, skipped: more.skipped && !first.questionsAdded, questionsAdded: first.questionsAdded + more.questionsAdded };
 }
 
 /** One topic's top-up. Throws on an unknown topic id (a caller mistake). */

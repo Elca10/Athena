@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { addPlannedTopics, recordTopicReview, markBankGenerated } from "../topics.js";
-import { buildSessionTopicIds, MAX_SESSION_TOPICS } from "../sessionBuilder.js";
+import { buildSessionTopicIds, repeatTopicsToSize, shuffleWithinGroups, MAX_SESSION_TOPICS } from "../sessionBuilder.js";
 import { makeTempDir } from "../testHelpers/tempDir.js";
 
 async function scratchDir() {
@@ -81,4 +81,19 @@ test("preferBanked (Ready mode) puts topics that already have questions first, k
   await markBankGenerated(dir, [c.id]);
   assert.deepEqual(await buildSessionTopicIds(dir, ["s1"], { preferBanked: true }), [c.id, a.id, b.id]);
   assert.deepEqual(await buildSessionTopicIds(dir, ["s1"]), [a.id, b.id, c.id], "Live: plain due order");
+});
+
+test("repeatTopicsToSize goes round the topics again, up to a few questions each (issue #26)", () => {
+  assert.deepEqual(repeatTopicsToSize(["a", "b", "c"], 5), ["a", "b", "c", "a", "b"]);
+  assert.equal(repeatTopicsToSize(["a", "b"], 50).length, 8);
+  assert.deepEqual(repeatTopicsToSize(["a", "b", "c"], 2), ["a", "b", "c"]);
+  assert.deepEqual(repeatTopicsToSize([], 5), []);
+});
+
+test("shuffleWithinGroups reorders topics but keeps each group's places (issue #29)", () => {
+  const ids = ["a1", "b1", "a2", "b2", "a3"];
+  const shuffled = shuffleWithinGroups(ids, (id) => id[0], () => 0);
+  assert.notDeepEqual(shuffled, ids);
+  assert.deepEqual([...shuffled].sort(), [...ids].sort());
+  assert.deepEqual(shuffled.map((id) => id[0]), ids.map((id) => id[0]));
 });

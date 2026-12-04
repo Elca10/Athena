@@ -100,7 +100,7 @@ async function getJson<T>(url: string): Promise<T> {
 
 async function postJson<T>(url: string): Promise<T> {
   const res = await fetch(url, { method: "POST" });
-  if (!res.ok) throw new Error(`POST ${url} responded ${res.status}`);
+  if (!res.ok) throw new Error(await errorMessage(res, `POST ${url} responded ${res.status}`));
   return res.json();
 }
 
@@ -261,7 +261,7 @@ export function submitLiveAnswer(
 // both real, recoverable results, not request errors, same posture
 // server/src/readySession.js documents on `generateNextReadyQuestion`.
 export type ReadyQuestionResult =
-  | { ok: true; done: true; awaitingReflection: true; session: Session; bankTopUps: unknown[] }
+  | { ok: true; done: true; awaitingReflection: true; session: Session }
   | { ok: true; done?: false; session: Session }
   | { ok: false; noBank: true; topicId: string; reason: string };
 
@@ -516,6 +516,12 @@ export async function scanBank(subjectId: string, { topicIds }: { topicIds?: str
   });
   if (!res.ok) throw new Error(`POST /api/subjects/${subjectId}/topics/bank/scan responded ${res.status}`);
   return res.json();
+}
+
+/** "Write more practice questions" (issue #27): a chunk of topics per call,
+ * the ones with the fewest unseen questions first. */
+export function writeMoreQuestions(subjectId: string): Promise<Pick<BankScanResult, "ok" | "skipped" | "questionsAdded" | "errors">> {
+  return postJson(`/api/subjects/${subjectId}/topics/bank/more`);
 }
 
 // Mirrors server/src/bugReport.js's two-step flow (SPEC.md section 10/

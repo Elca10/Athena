@@ -4,6 +4,7 @@ import {
   listReflections,
   listTopics,
   removeContent,
+  writeMoreQuestions,
   type ContentItem,
   type Reflection,
   type Topic,
@@ -66,6 +67,30 @@ export function SubjectDetailPanel({
   const [reflectionsError, setReflectionsError] = useState<string | null>(null);
   const [bigIdeasDirty, setBigIdeasDirty] = useState(false);
   const [deadlineDraft, setDeadlineDraft] = useState(false);
+
+  const [writing, setWriting] = useState(false);
+  const [writeResult, setWriteResult] = useState<{ ok: boolean; message: string } | null>(null);
+
+  async function writeMore() {
+    setWriting(true);
+    setWriteResult(null);
+    try {
+      const { questionsAdded, skipped, errors } = await writeMoreQuestions(subjectId);
+      const added = questionsAdded ? `Added ${questionsAdded} practice question${questionsAdded === 1 ? "" : "s"}.` : "";
+      if (errors.length) {
+        setWriteResult({ ok: false, message: `${added || "No questions were added."} Some couldn't be written: ${errors.join("; ")}` });
+      } else if (skipped) {
+        setWriteResult({ ok: true, message: "Athena is already writing questions for this subject. They'll be ready in a minute or two." });
+      } else {
+        setWriteResult({ ok: true, message: added || "No new questions this time." });
+      }
+      onContentChanged?.();
+    } catch (err) {
+      setWriteResult({ ok: false, message: err instanceof Error ? err.message : "Couldn't write more questions." });
+    } finally {
+      setWriting(false);
+    }
+  }
 
   function closePanel() {
     if (bigIdeasDirty && !window.confirm("Discard your unsaved big ideas edit?")) return;
@@ -169,6 +194,24 @@ export function SubjectDetailPanel({
             </ul>
           )}
         </section>
+
+        {topics !== null && topics.length > 0 && (
+          <section className="subject-detail-section" aria-labelledby="subject-detail-questions">
+            <h3 id="subject-detail-questions">Practice questions</h3>
+            <p className="dashboard-empty">
+              Adds new questions for up to 12 topics, starting with the ones running low. Uses some of your Claude usage.
+            </p>
+            <button type="button" className="btn-secondary" onClick={writeMore} disabled={writing}>
+              {writing ? "Writing questions…" : "Write more practice questions"}
+            </button>
+            {writing && <p className="dashboard-empty">This can take a few minutes. You can close this and keep studying.</p>}
+            {writeResult && (
+              <p className={writeResult.ok ? "dashboard-empty" : "content-panel-error"} role="status">
+                {writeResult.message}
+              </p>
+            )}
+          </section>
+        )}
 
         <DeadlinesSection subjectId={subjectId} topics={topics} onChanged={onContentChanged} onDirtyChange={setDeadlineDraft} />
 

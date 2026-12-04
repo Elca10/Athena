@@ -1,0 +1,1 @@
+Pick a 50-question session and you get up to 50 questions, even with fewer topics due: **Ready** and **Hybrid** ask up to 4 about each topic, and Athena writes more as you go. Coming back to a session while a question was loading no longer gets it stuck. (#26)

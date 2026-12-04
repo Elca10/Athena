@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createSubject } from "../subjects.js";
-import { addPlannedTopics, listTopics, getTopicById, recordTopicReview } from "../topics.js";
+import { addPlannedTopics, listTopics, getTopicById, markBankGenerated, recordTopicReview } from "../topics.js";
 import { addBankQuestions, listBankQuestions, markQuestionShown } from "../questionBank.js";
 import { createSession, getSession } from "../sessions.js";
 import {
@@ -15,19 +15,14 @@ import {
   submitReadyAnswer,
   submitReadySelfGrade,
   topUpDrainedTopics,
+  prepareSessionBanks,
+  sameClozeAnswer,
 } from "../readySession.js";
 import { makeTempDir } from "../testHelpers/tempDir.js";
 
 async function scratchDir() {
   return makeTempDir("athena-ready-session-");
 }
-
-// A session reaching its natural end always re-checks its topics for a
-// drained bank (readySession.js's topUpDrainedTopics) — tests that aren't
-// specifically about that behavior inject this no-op instead of the real
-// `topUpTopicBank`, which would otherwise shell out to the actual `claude`
-// CLI the moment a single-question bank gets used up.
-const noOpTopUp = async () => ({ ok: true, skipped: false, questionsAdded: 0, errors: [] });
 
 function shortAnswerQuestion(overrides = {}) {
   return {
@@ -57,6 +52,12 @@ test("pickBankQuestion prefers a never-shown question over a shown one", () => {
   const shown = { id: "a", seenCount: 1, lastShownAt: new Date().toISOString() };
   const neverShown = { id: "b", seenCount: 0, lastShownAt: null };
   assert.equal(pickBankQuestion([shown, neverShown]).id, "b");
+});
+
+test("pickBankQuestion serves an unseen question before a seen one at the target difficulty (issue #29)", () => {
+  const seen = { id: "seen", type: "apply", difficulty: "medium", seenCount: 1, lastShownAt: "2026-12-01T00:00:00.000Z" };
+  const unseen = { id: "unseen", type: "apply", difficulty: "hard", seenCount: 0, lastShownAt: null };
+  assert.equal(pickBankQuestion([seen, unseen], { targetDifficulty: "medium", recentTypes: ["apply"] }).id, "unseen");
 });
 
 test("pickBankQuestion breaks a seenCount tie by the oldest lastShownAt", () => {
@@ -192,6 +193,38 @@ test("gradeAutoGradedAnswer grades cloze case-insensitively and trimmed", () => 
   const q = { type: "cloze", clozeAnswer: "mitochondria" };
   assert.equal(gradeAutoGradedAnswer(q, { answerText: "  Mitochondria  " }), true);
   assert.equal(gradeAutoGradedAnswer(q, { answerText: "nucleus" }), false);
+});
+
+test("sameClozeAnswer ignores formatting (issue #30)", () => {
+  for (const [given, expected] of [
+    ["m-n", "m - n"],
+    ["m \u2212 n", "m-n"],
+    ["execution (run) time", "execution time"],
+    ["execution time", "execution (run) time"],
+    ["run time", "run-time"],
+    ["Runtime.", "run time"],
+    ["max-min", "max - min"],
+    ["\u201cstack\u201d", "stack"],
+  ]) {
+    assert.ok(sameClozeAnswer(given, expected), `${given} should match ${expected}`);
+  }
+});
+
+test("sameClozeAnswer still tells different answers apart", () => {
+  for (const [given, expected] of [
+    ["mn", "m-n"],
+    ["m+n", "m-n"],
+    ["f", "f(n)"],
+    ["O(n)", "O(log n)"],
+    ["O (n log n)", "O (log n)"],
+    ["2a+b", "2 (a+b)"],
+    ["time", "execution time"],
+    ["", "stack"],
+    ["(run)", "stack"],
+    ["-", "stack"],
+  ]) {
+    assert.ok(!sameClozeAnswer(given, expected), `${given} should not match ${expected}`);
+  }
 });
 
 test("gradeAutoGradedAnswer rejects a non-auto-gradable type", () => {
@@ -367,7 +400,7 @@ test("generateNextReadyQuestion moves the session to waiting for a reflection on
   await submitReadyAnswer(dir, session.id, { answerText: "it calls itself with a base case", confidence: 3 });
   await submitReadySelfGrade(dir, session.id, { selfGrades: [{ status: "got_it" }, { status: "got_it" }] });
 
-  const result = await generateNextReadyQuestion(dir, session.id, { topUp: noOpTopUp });
+  const result = await generateNextReadyQuestion(dir, session.id);
   assert.equal(result.ok, true);
   assert.equal(result.done, true);
   assert.equal(result.awaitingReflection, true);
@@ -408,10 +441,10 @@ test("topUpDrainedTopics tops up a subject's drained topics in one call, not one
   assert.deepEqual(calls, [[topic.id, other.id]]);
 });
 
-test("topUpDrainedTopics skips a topic that still has an unseen question", async () => {
+test("topUpDrainedTopics skips a topic that still has unseen questions", async () => {
   const dir = await scratchDir();
   const { subject, topic } = await seedSubjectWithTopic(dir);
-  const [shown] = await addBankQuestions(dir, topic.id, subject.id, [shortAnswerQuestion(), shortAnswerQuestion()]);
+  const [shown] = await addBankQuestions(dir, topic.id, subject.id, [shortAnswerQuestion(), shortAnswerQuestion(), shortAnswerQuestion()]);
   await markQuestionShown(dir, shown.id);
 
   let called = false;
@@ -437,22 +470,34 @@ test("topUpDrainedTopics skips a topic with no bank at all (not generated yet, n
   assert.equal(called, false);
 });
 
-test("generateNextReadyQuestion's done result includes bankTopUps for a session that drained a topic", async () => {
+test("generateNextReadyQuestion returns the question already up instead of failing (issue #26)", async () => {
   const dir = await scratchDir();
   const { subject, topic } = await seedSubjectWithTopic(dir);
-  await addBankQuestions(dir, topic.id, subject.id, [shortAnswerQuestion()]);
+  await addBankQuestions(dir, topic.id, subject.id, [shortAnswerQuestion(), shortAnswerQuestion({ prompt: "Another" })]);
   const session = await createSession(dir, { subjectIds: [subject.id], mode: "ready", topicIds: [topic.id] });
+  const first = await generateNextReadyQuestion(dir, session.id);
+  const again = await generateNextReadyQuestion(dir, session.id);
+  assert.equal(again.session.currentQuestion.bankQuestionId, first.session.currentQuestion.bankQuestionId);
+});
 
-  await generateNextReadyQuestion(dir, session.id);
-  await submitReadyAnswer(dir, session.id, { answerText: "it calls itself with a base case", confidence: 3 });
-  await submitReadySelfGrade(dir, session.id, { selfGrades: [{ status: "got_it" }, { status: "got_it" }] });
+test("prepareSessionBanks writes only what the session will run out of (issue #26)", async () => {
+  const dir = await scratchDir();
+  const { subject, topic } = await seedSubjectWithTopic(dir);
+  const [plenty, missing] = await addPlannedTopics(dir, subject.id, ["Plenty", "Missing"]);
+  await addBankQuestions(dir, topic.id, subject.id, [shortAnswerQuestion()]);
+  await addBankQuestions(dir, plenty.id, subject.id, [shortAnswerQuestion(), shortAnswerQuestion({ prompt: "Another" })]);
+  await markBankGenerated(dir, [topic.id, plenty.id]);
+  const calls = [];
+  const scan = async (_dir, _subjectId, { topicIds }) => (calls.push(["scan", topicIds]), { errors: [] });
+  const topUp = async (_dir, ids) => (calls.push(["topUp", ids]), { errors: ["boom"] });
+  const ids = [topic.id, plenty.id, missing.id, topic.id, plenty.id];
+  assert.deepEqual(await prepareSessionBanks(dir, { topicIds: ids }, { scan, topUp }), ["boom"]);
+  assert.deepEqual(calls, [["scan", [missing.id]], ["topUp", [topic.id]]]);
 
-  const topUp = async () => ({ ok: true, skipped: false, questionsAdded: 3, errors: [] });
-  const result = await generateNextReadyQuestion(dir, session.id, { topUp });
-  assert.equal(result.done, true);
-  assert.equal(result.bankTopUps.length, 1);
-  assert.deepEqual(result.bankTopUps[0].topicIds, [topic.id]);
-  assert.equal(result.bankTopUps[0].questionsAdded, 3);
+  // Nothing ready at all: the user is asked first, so nothing is written.
+  calls.length = 0;
+  await prepareSessionBanks(dir, { topicIds: [missing.id] }, { scan, topUp });
+  assert.deepEqual(calls, []);
 });
 
 test("generateNextReadyQuestion rejects a live-mode session", async () => {
@@ -799,7 +844,7 @@ test("full ready-mode round trip across two topics moves the session to waiting 
   const a2 = await submitReadyAnswer(dir, session.id, { selectedIndex: 1, confidence: 5 });
   assert.equal(a2.isCorrect, true);
 
-  const done = await generateNextReadyQuestion(dir, session.id, { topUp: noOpTopUp });
+  const done = await generateNextReadyQuestion(dir, session.id);
   assert.equal(done.done, true);
   assert.equal(done.awaitingReflection, true);
   assert.equal(done.session.status, "waiting");
@@ -901,4 +946,20 @@ test("hybrid: self-grading is a Ready-only step", async () => {
   const session = await createSession(dir, { subjectIds: [subject.id], mode: "hybrid", topicIds: [topic.id] });
   await generateNextReadyQuestion(dir, session.id);
   await assert.rejects(() => submitReadySelfGrade(dir, session.id, { selfGrades: [{ status: "got_it" }, { status: "got_it" }] }), /ready-mode/);
+});
+
+test("asking about a topic twice in a session only reschedules it once, unless the repeat is missed (issue #26)", async () => {
+  const dir = await scratchDir();
+  const { subject, topic } = await seedSubjectWithTopic(dir);
+  const cloze = (prompt) => ({ type: "cloze", prompt, difficulty: "medium", modelAnswer: "stack", clozeAnswer: "stack" });
+  await addBankQuestions(dir, topic.id, subject.id, [cloze("A _____"), cloze("B _____"), cloze("C _____")]);
+  const session = await createSession(dir, { subjectIds: [subject.id], mode: "ready", topicIds: [topic.id, topic.id, topic.id] });
+  const reps = [];
+  for (const answerText of ["stack", "stack", "queue"]) {
+    await generateNextReadyQuestion(dir, session.id);
+    await submitReadyAnswer(dir, session.id, { answerText, confidence: 3 });
+    reps.push((await getTopicById(dir, topic.id)).fsrs.reps);
+  }
+  assert.deepEqual(reps, [1, 1, 2]);
+  assert.equal((await generateNextReadyQuestion(dir, session.id)).done, true);
 });

@@ -78,6 +78,13 @@ async function seedTwoTopicSessionSingleTopicHistory(dir) {
 
 // --- pickNextTopicId ---------------------------------------------------
 
+test("pickNextTopicId asks about a topic as many times as it's listed (issue #26)", () => {
+  const ids = ["a", "b", "a"];
+  assert.equal(pickNextTopicId(ids, [{ topicId: "a" }]), "b");
+  assert.equal(pickNextTopicId(ids, [{ topicId: "a" }, { topicId: "b" }]), "a");
+  assert.equal(pickNextTopicId(ids, [{ topicId: "a" }, { topicId: "b" }, { topicId: "a" }]), null);
+});
+
 test("pickNextTopicId returns the first topic when history is empty", () => {
   assert.equal(pickNextTopicId(["a", "b", "c"], []), "a");
 });
@@ -473,12 +480,16 @@ test("generateNextLiveQuestion rejects a session with no topics", async () => {
   await assert.rejects(() => generateNextLiveQuestion(dir, session.id), /no topics to ask about/);
 });
 
-test("generateNextLiveQuestion refuses to overwrite an existing current question", async () => {
+test("generateNextLiveQuestion returns the question already up instead of replacing it or failing (issue #26)", async () => {
   const dir = await scratchDir();
   const { session } = await seedSession(dir);
   const runTurn = async () => fence({ prompt: "First one", type: "free_recall", difficulty: "intro" });
   await generateNextLiveQuestion(dir, session.id, { runTurn });
-  await assert.rejects(() => generateNextLiveQuestion(dir, session.id, { runTurn }), /already has a current question/);
+  const again = await generateNextLiveQuestion(dir, session.id, {
+    runTurn: async () => assert.fail("must not start another model turn"),
+  });
+  assert.equal(again.ok, true);
+  assert.equal(again.session.currentQuestion.prompt, "First one");
 });
 
 test("generateNextLiveQuestion asks about the next unasked topic once the first has history", async () => {
