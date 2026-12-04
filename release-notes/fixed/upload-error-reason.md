@@ -1,0 +1,1 @@
+Reading slides and PDFs failed with a message about "MultiEdit" that had nothing to do with the problem. Athena now shows the real reason (for example, that Claude Code needs you to log in again). (#25, #28)

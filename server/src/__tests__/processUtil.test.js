@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { knownWindowsCliDirs, withExtraPathDirs } from "../processUtil.js";
+import { claudeFailure, knownWindowsCliDirs, withExtraPathDirs } from "../processUtil.js";
 
 test("knownWindowsCliDirs: native installer, winget links, and npm global dirs", () => {
   const dirs = knownWindowsCliDirs({
@@ -36,4 +36,13 @@ test("withExtraPathDirs: handles an empty or undefined PATH", () => {
 test("withExtraPathDirs: idempotent", () => {
   const once = withExtraPathDirs("C:\\Windows", ["C:\\a"], { existsFn: () => true });
   assert.equal(withExtraPathDirs(once, ["C:\\a"], { existsFn: () => true }), once);
+});
+
+test("claudeFailure gives the real reason from stdout, not a stderr warning (issues #25 and #28)", () => {
+  const warning = 'Permission deny rule "MultiEdit" matches no known tool \u2014 check for typos.\n';
+  const { message } = claudeFailure({ code: 1, stdout: "Not logged in \u00b7 Please run /login\n", stderr: warning });
+  assert.match(message, /Not logged in/);
+  assert.doesNotMatch(message, /MultiEdit/);
+  assert.match(claudeFailure({ code: 1, stderr: "boom" }).message, /boom/);
+  assert.match(claudeFailure({ code: 7, stderr: warning }).message, /exit code 7/);
 });

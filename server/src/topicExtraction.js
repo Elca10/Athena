@@ -23,7 +23,7 @@
 // content, not something to let it act on any further than "describe
 // what's in it".
 
-import { runCommand, backgroundTurnArgs, TOPIC_MODEL, TOPIC_EFFORT } from "./processUtil.js";
+import { runCommand, claudeFailure, backgroundTurnArgs, TOPIC_MODEL, TOPIC_EFFORT } from "./processUtil.js";
 import { listContent, markTopicsExtracted } from "./content.js";
 import { loadMaterial, splitOversized, materialBlock, MATERIAL_IS_DATA } from "./material.js";
 import { addPlannedTopics, listTopics } from "./topics.js";
@@ -31,7 +31,7 @@ import { addPlannedTopics, listTopics } from "./topics.js";
 /** Tools this turn can never use. Read is deliberately not on this list —
  * it's the only tool the turn needs, pointed at the exact paths named in
  * the prompt. */
-const DENIED_TOOLS = ["Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "WebFetch", "WebSearch", "mcp__*"];
+const DENIED_TOOLS = ["Write", "Edit", "NotebookEdit", "Bash", "WebFetch", "WebSearch", "mcp__*"];
 
 /** Most files one extraction turn is pointed at. */
 export const MAX_FILES_PER_BATCH = 6;
@@ -234,7 +234,7 @@ export async function runExtractionTurn(prompt, { env } = {}) {
     input: prompt,
   });
   if (result.code !== 0) {
-    throw new Error(`claude exited with code ${result.code}: ${result.stderr.slice(0, 300)}`);
+    throw claudeFailure(result);
   }
   return result.stdout;
 }

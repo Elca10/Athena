@@ -18,7 +18,7 @@
 // there's no partial-update merge to get wrong here -- each check simply
 // replaces the whole cached reading.
 
-import { runCommand } from "./processUtil.js";
+import { runCommand, claudeFailure } from "./processUtil.js";
 import { makeJsonFileStore } from "./store/jsonFileStore.js";
 import { appDataSubdirs } from "./dataDir.js";
 
@@ -110,7 +110,7 @@ export function parseUsageCommandText(text, now = Date.now()) {
 export async function runUsageCheckTurn({ env } = {}) {
   const result = await runCommand("claude", ["-p", "--", "/usage"], { timeoutMs: TURN_TIMEOUT_MS, env });
   if (result.code !== 0) {
-    throw new Error(`claude exited with code ${result.code}: ${result.stderr.slice(0, 300)}`);
+    throw claudeFailure(result);
   }
   return result.stdout;
 }

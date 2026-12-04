@@ -185,6 +185,21 @@ export function spawnCommand(command, args, { cwd } = {}) {
   return spawn(command, args, { cwd, windowsHide: true });
 }
 
+/**
+ * Why a `claude -p` run failed, in its own words. The CLI prints the actual
+ * reason ("Not logged in", a usage limit, an API error) on stdout, while
+ * stderr can hold nothing but a warning, so stderr alone told users about
+ * the warning instead (issues #25 and #28).
+ */
+export function claudeFailure({ code, stdout = "", stderr = "" }) {
+  const errors = stderr
+    .split(/\r?\n/)
+    .filter((line) => !/^Permission \w+ rule .* matches no known tool/.test(line.trim()))
+    .join("\n");
+  const reason = [stdout, errors].map((s) => s.trim()).filter(Boolean).join(" ");
+  return new Error(`Claude Code stopped with an error: ${reason.slice(0, 300) || `exit code ${code}, no details given`}`);
+}
+
 /** The system prompt for every background `claude -p` turn. Each turn's
  * own prompt carries the full task; this just replaces Claude Code's
  * default coding-assistant prompt. */
